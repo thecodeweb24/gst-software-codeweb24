@@ -39,6 +39,12 @@ import { makeSelfSignedCert, certStillGood } from './src/utils/selfSignedCert.js
 import { pairPageHtml, pairPageCsp, guidePageHtml, guidePageCsp } from './src/utils/pairPage.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const IS_VERCEL = process.env.VERCEL === '1';
+if (IS_VERCEL) {
+  const vercelHome = '/tmp/free-gst-billing';
+  fs.mkdirSync(vercelHome, { recursive: true });
+  process.env.FGSB_HOME = vercelHome;
+}
 // v1.10.84 - data/, Saved Invoices/ and Trash/ live in APP_HOME: the folder
 // the Windows Setup wrote into home.txt, else this folder (the ZIP layout).
 let APP_HOME;
@@ -77,18 +83,20 @@ const LOCK_ID = crypto.randomUUID();
 const LOCK_HOST = os.hostname();
 try { makeDir(DATA_DIR); } catch { /* reported below */ }
 {
-  const lock = await acquireLock(LOCK_FILE, { pid: process.pid, host: LOCK_HOST, id: LOCK_ID, identify: portIdentity });
-  if (!lock.ok) {
-    if (lock.reason === 'other-host') {
-      console.log(`\n  These books are open in Free GST Billing on another computer (${lock.held.host}).`);
-      console.log(`  Close the app there first. If it is not running there, delete ${LOCK_FILE} and open the app again.\n`);
-      process.exit(1);
+  if (!IS_VERCEL) {
+    const lock = await acquireLock(LOCK_FILE, { pid: process.pid, host: LOCK_HOST, id: LOCK_ID, identify: portIdentity });
+    if (!lock.ok) {
+      if (lock.reason === 'other-host') {
+        console.log(`\n  These books are open in Free GST Billing on another computer (${lock.held.host}).`);
+        console.log(`  Close the app there first. If it is not running there, delete ${LOCK_FILE} and open the app again.\n`);
+        process.exit(1);
+      }
+      console.log(`\n  Free GST Billing is already running for these books${lock.held?.port ? ` at http://localhost:${lock.held.port}` : ''} (process ${lock.held?.pid}).`);
+      console.log('  Not starting a second copy: two copies would overwrite each other\'s changes.\n');
+      process.exit(0);
     }
-    console.log(`\n  Free GST Billing is already running for these books${lock.held?.port ? ` at http://localhost:${lock.held.port}` : ''} (process ${lock.held?.pid}).`);
-    console.log('  Not starting a second copy: two copies would overwrite each other\'s changes.\n');
-    process.exit(0);
+    process.on('exit', () => releaseLock(LOCK_FILE, LOCK_ID));
   }
-  process.on('exit', () => releaseLock(LOCK_FILE, LOCK_ID));
 }
 
 // Port choice — we deliberately default to a high, unusual number rather than
@@ -147,12 +155,14 @@ app.use(createPhoneGate({
 const LOCAL_HOST_RE = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
 app.use((req, res, next) => {
   // The phone listener checked its own Host and Origin in the gate above.
+  if (IS_VERCEL) return next();
   if (req.socket.encrypted || LOCAL_HOST_RE.test(String(req.headers.host || ''))) return next();
   return res.status(403).json({ error: 'This app only answers http://localhost' });
 });
 
 app.use((req, res, next) => {
   if (req.socket.encrypted) return next(); // same-origin only, checked in the gate
+  if (IS_VERCEL) return next();
   const origin = req.headers.origin;
   const allow =
     !origin ||
@@ -2893,11 +2903,13 @@ function runDailyBackup() {
   return dailyBackupRun;
 }
 
-setTimeout(runDailyBackup, 5000);
-// Checked every hour (it does nothing once today's backup exists), so a PC
-// left on overnight gets the new day's backup soon after midnight rather
-// than up to 24 hours later.
-setInterval(runDailyBackup, 60 * 60 * 1000);
+if (!IS_VERCEL) {
+  setTimeout(runDailyBackup, 5000);
+  // Checked every hour (it does nothing once today's backup exists), so a PC
+  // left on overnight gets the new day's backup soon after midnight rather
+  // than up to 24 hours later.
+  setInterval(runDailyBackup, 60 * 60 * 1000);
+}
 
 // Backup management endpoints
 app.get('/api/backups', (req, res) => {
@@ -3151,8 +3163,10 @@ function purgeOldTrash() {
 }
 // Also once at start-up: the server usually runs only while the PC is on, so
 // a 24-hour timer alone never fired and the trash was never emptied.
-setTimeout(purgeOldTrash, 10000);
-setInterval(purgeOldTrash, 24 * 60 * 60 * 1000);
+if (!IS_VERCEL) {
+  setTimeout(purgeOldTrash, 10000);
+  setInterval(purgeOldTrash, 24 * 60 * 60 * 1000);
+}
 
 // v1.10.0 — Health-check endpoint moved here (was registered AFTER the
 // SPA catch-all → every GET /api/health returned "No such endpoint" →
@@ -3387,8 +3401,10 @@ function gracefulShutdown(signal) {
     process.exit(0);
   });
 }
-process.on('SIGINT', () => gracefulShutdown('SIGINT'));
-process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+if (!IS_VERCEL) {
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+}
 
 // =====================================================
 // Recurring invoices — auto-fire on boot + daily interval
@@ -3628,14 +3644,14 @@ app.post('/api/recurring/:id/generate', (req, res) => {
   }
 });
 
-// (--after-pid, the wait for the old copy on Restart, is at the top: before the lock.)
-startServer(STARTING_PORT);
-// Fire once after a short delay so the listener is up first; then once a day
-// for users whose server stays up >24h.
-// v1.10.6 — audit L19: async caller. Uncaught rejections logged via
-// the top-level unhandledRejection handler installed above.
-setTimeout(() => { processDueRecurring().catch(err => logFatal(err, 'recurring')); }, 3000);
-// Hourly: a template only fires once its nextDate has come, so checking more
-// often never makes extra invoices - it just stops a template due today from
-// waiting until the same time tomorrow on a PC that stays on.
-setInterval(() => { processDueRecurring().catch(err => logFatal(err, 'recurring')); }, 60 * 60 * 1000);
+if (!IS_VERCEL) {
+  // (--after-pid, the wait for the old copy on Restart, is at the top: before the lock.)
+  startServer(STARTING_PORT);
+  // Fire once after a short delay so the listener is up first; then once a day
+  // for users whose server stays up >24h.
+  setTimeout(() => { processDueRecurring().catch(err => logFatal(err, 'recurring')); }, 3000);
+  // Hourly: a template only fires once its nextDate has come.
+  setInterval(() => { processDueRecurring().catch(err => logFatal(err, 'recurring')); }, 60 * 60 * 1000);
+}
+
+export default app;
